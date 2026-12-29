@@ -233,6 +233,21 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 .imgview.show{display:flex}
 .imgview img{max-width:100%;max-height:100%;margin:auto;object-fit:contain}
 .imgview .close{position:absolute;top:14px;right:16px;background:rgba(255,255,255,0.2);color:#fff;border:none;width:44px;height:44px;border-radius:50%;font-size:22px;cursor:pointer}
+
+/* ---------- Sign-in screen ---------- */
+.login{position:fixed;inset:0;z-index:400;background:linear-gradient(160deg,#2E3B66,#1b233f);display:none;flex-direction:column;align-items:center;justify-content:center;padding:26px}
+.login.show{display:flex}
+.login-box{width:100%;max-width:360px;text-align:center;color:#fff}
+.login .lg-crest{width:88px;height:88px;margin:0 auto 18px;border:2px solid #C9A227}
+.login h2{font-size:22px;font-weight:800;margin-bottom:6px}
+.login p{font-size:13.5px;color:rgba(255,255,255,0.78);margin-bottom:22px;line-height:1.55}
+.login input{width:100%;border:none;border-radius:13px;padding:15px 16px;font-size:16px;margin-bottom:12px;font-family:inherit;background:rgba(255,255,255,0.96);color:#20232E}
+.login input:focus{outline:2px solid #C9A227}
+.login .btn{background:#C9A227;color:#20232E}
+.login .err{background:rgba(0,0,0,0.25);color:#FFD9CF;border-radius:11px;padding:11px 13px;font-size:13px;margin-bottom:13px;display:none;line-height:1.5}
+.login .err.show{display:block}
+.login .skip{margin-top:20px;color:rgba(255,255,255,0.68);font-size:13px;text-decoration:underline;cursor:pointer;background:none;border:none;font-family:inherit}
+.login .busy{opacity:0.6;pointer-events:none}
 </style>
 </head>
 <body>
@@ -256,14 +271,16 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;b
 
 <div class="sheet-bg" id="sheetBg"><div class="sheet" id="sheet"></div></div>
 <div class="imgview" id="imgView"><button class="close" id="imgClose">✕</button></div>
+<div class="login" id="login"></div>
 
 <script>
 "use strict";
 
 /* =========================================================
    Family Hub — one simple portal for Ferdi & Ane's family.
-   All data is stored on THIS phone only (localStorage).
-   Nothing is uploaded to the internet.
+   Before sign-in: data stays on this phone only (localStorage).
+   After sign-in: data is also kept in the family's PRIVATE cloud
+   (Supabase, login-protected) so both phones share it. Never public.
    ========================================================= */
 
 var PALETTE = ['#3E4C7A','#C56B8E','#2F7D5B','#D4923B','#7B5EA7','#3C91A6','#C0553B','#5B8C3E'];
@@ -320,11 +337,172 @@ function migrate(){
   // always open the calendar on the current month
   var n=new Date(); state.calMonth=n.getFullYear()+'-'+String(n.getMonth()+1).padStart(2,'0');
 }
-function save(){ try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){ alert('Could not save — the phone storage may be full (large photos take space).'); } }
+function save(){ try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){ alert('Could not save — the phone storage may be full (large photos take space).'); } scheduleCloudPush(); }
+
+/* =========================================================
+   CLOUD SYNC — so Ferdi & Ane share everything.
+   Uses Supabase (email + password login + a private family row).
+   If not signed in, the app just works on this phone (no lock-out).
+   ========================================================= */
+var SB_URL='https://nrxtglouybehirvywods.supabase.co';
+var SB_KEY='sb_publishable_0zrUxw6L2Eyp6vYFGrX6Ww_utYOCKLQ';
+var AUTH_KEY='familyHub.auth';
+var ROW_ID='family';
+
+var auth=null;              // {access_token, refresh_token, expires_at, email}
+var lastCloudStamp=null;    // the updated_at we last applied
+var syncStarted=false;
+var cloudTimer=null;
+
+function loadAuth(){ try{ auth=JSON.parse(localStorage.getItem(AUTH_KEY))||null; }catch(e){ auth=null; } }
+function saveAuth(){ try{ localStorage.setItem(AUTH_KEY, JSON.stringify(auth)); }catch(e){} }
+function clearAuth(){ auth=null; try{ localStorage.removeItem(AUTH_KEY); }catch(e){} }
+
+function sbHeaders(extra){
+  var h={ 'apikey':SB_KEY, 'Authorization':'Bearer '+(auth?auth.access_token:''), 'Content-Type':'application/json' };
+  if(extra) for(var k in extra) h[k]=extra[k];
+  return h;
+}
+
+function sbSignIn(email, password){
+  return fetch(SB_URL+'/auth/v1/token?grant_type=password',{
+    method:'POST', headers:{ 'apikey':SB_KEY, 'Content-Type':'application/json' },
+    body:JSON.stringify({ email:email, password:password })
+  }).then(function(r){ return r.json().then(function(j){ return { ok:r.ok, j:j }; }); })
+  .then(function(res){
+    if(!res.ok){ throw new Error((res.j && (res.j.error_description||res.j.msg||res.j.error)) || 'Invalid login credentials'); }
+    auth={ access_token:res.j.access_token, refresh_token:res.j.refresh_token,
+      expires_at: Date.now()+((res.j.expires_in||3600)*1000), email:email };
+    saveAuth(); return auth;
+  });
+}
+function sbRefresh(){
+  if(!auth || !auth.refresh_token) return Promise.reject(new Error('no session'));
+  return fetch(SB_URL+'/auth/v1/token?grant_type=refresh_token',{
+    method:'POST', headers:{ 'apikey':SB_KEY, 'Content-Type':'application/json' },
+    body:JSON.stringify({ refresh_token:auth.refresh_token })
+  }).then(function(r){ if(!r.ok) throw new Error('refresh failed'); return r.json(); })
+  .then(function(j){ auth.access_token=j.access_token; auth.refresh_token=j.refresh_token;
+    auth.expires_at=Date.now()+((j.expires_in||3600)*1000); saveAuth(); return auth; });
+}
+function withToken(){
+  if(!auth) return Promise.reject(new Error('not signed in'));
+  if(Date.now() < auth.expires_at-60000) return Promise.resolve(auth);
+  return sbRefresh().catch(function(e){ clearAuth(); throw e; });
+}
+
+/* Read the shared family row and show it here */
+function pullCloud(){
+  if(!auth) return Promise.resolve(false);
+  return withToken().then(function(){
+    return fetch(SB_URL+'/rest/v1/app_state?id=eq.'+ROW_ID+'&select=data,updated_at',{ headers:sbHeaders() });
+  }).then(function(r){ if(!r.ok) throw new Error('pull '+r.status); return r.json(); })
+  .then(function(rows){
+    if(rows && rows.length && rows[0].data){
+      if(rows[0].updated_at!==lastCloudStamp){ lastCloudStamp=rows[0].updated_at; applyCloud(rows[0].data); return true; }
+      return false;
+    }
+    if(!rows || !rows.length){ return pushCloud(true).then(function(){ return false; }); } // seed empty cloud
+    return false;
+  }).catch(function(e){ if(window.console) console.warn('sync pull:', e.message); return false; });
+}
+function applyCloud(data){
+  if(sheetBg.classList.contains('show')) return;   // don't yank data out from under an open editor
+  state=data; migrate();
+  try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){}
+  render();
+}
+/* Write our state up to the shared family row */
+function pushCloud(immediate){
+  if(!auth) return Promise.resolve(false);
+  return withToken().then(function(){
+    var body=[{ id:ROW_ID, data:state, updated_at:new Date().toISOString() }];
+    return fetch(SB_URL+'/rest/v1/app_state?on_conflict=id',{
+      method:'POST',
+      headers:sbHeaders({ 'Prefer':'resolution=merge-duplicates,return=representation' }),
+      body:JSON.stringify(body)
+    });
+  }).then(function(r){ if(!r.ok) return r.text().then(function(t){ throw new Error('push '+r.status+' '+t); }); return r.json(); })
+  .then(function(rows){ if(rows && rows[0] && rows[0].updated_at) lastCloudStamp=rows[0].updated_at; return true; })
+  .catch(function(e){ if(window.console) console.warn('sync push:', e.message); return false; });
+}
+function scheduleCloudPush(){
+  if(!auth) return;
+  if(cloudTimer) clearTimeout(cloudTimer);
+  cloudTimer=setTimeout(function(){ cloudTimer=null; pushCloud(); }, 700);
+}
+function startSync(){
+  if(syncStarted || !auth) return; syncStarted=true;
+  pullCloud();
+  setInterval(function(){ if(!document.hidden && auth) pullCloud(); }, 20000);
+  document.addEventListener('visibilitychange', function(){ if(!document.hidden && auth) pullCloud(); });
+}
+/* First sign-in on a device: cloud wins if it already has data (local kept as backup) */
+function firstSyncAfterLogin(){
+  return withToken().then(function(){
+    return fetch(SB_URL+'/rest/v1/app_state?id=eq.'+ROW_ID+'&select=data,updated_at',{ headers:sbHeaders() });
+  }).then(function(r){
+    if(r.status===404 || r.status===400 || r.status===406) throw new Error('NOCLOUD');
+    if(!r.ok) throw new Error('CLOUD'+r.status);
+    return r.json();
+  }).then(function(rows){
+    if(rows && rows.length && rows[0].data){
+      try{ localStorage.setItem('familyHub.local.backup', JSON.stringify(state)); }catch(e){}
+      lastCloudStamp=rows[0].updated_at; state=rows[0].data; migrate();
+      try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){}
+    } else {
+      return pushCloud(true);   // this device seeds the shared cloud
+    }
+  });
+}
+
+/* ---- Sign-in screen ---- */
+var loginEl=document.getElementById('login');
+function showLogin(){
+  loginEl.innerHTML=
+    '<div class="login-box">'+
+      '<span class="crest-wrap lg-crest"><span class="crest-fb" style="font-size:34px">E</span>'+
+        '<img src="'+((state&&state.appLogo)||'logo.png')+'" alt="Engelbrecht" onerror="this.style.display=\'none\'"></span>'+
+      '<h2>Family sign in</h2>'+
+      '<p>Sign in so you and Ane share the same calendar, kids\' info, photos and budget — on both phones.</p>'+
+      '<div class="err" id="loginErr"></div>'+
+      '<input id="loginEmail" type="email" autocomplete="username" autocapitalize="off" autocorrect="off" placeholder="Email">'+
+      '<input id="loginPass" type="password" autocomplete="current-password" placeholder="Password">'+
+      '<button class="btn" id="loginBtn">Sign in</button>'+
+      '<button class="skip" id="loginSkip">Use on this phone only (no sharing)</button>'+
+    '</div>';
+  loginEl.classList.add('show');
+  document.getElementById('loginBtn').onclick=doLogin;
+  document.getElementById('loginSkip').onclick=function(){ loginEl.classList.remove('show'); };
+  document.getElementById('loginPass').addEventListener('keydown', function(e){ if(e.key==='Enter') doLogin(); });
+}
+function doLogin(){
+  var email=(document.getElementById('loginEmail').value||'').trim();
+  var pass=document.getElementById('loginPass').value||'';
+  var err=document.getElementById('loginErr');
+  var btn=document.getElementById('loginBtn');
+  if(!email || !pass){ err.textContent='Please type your email and password.'; err.classList.add('show'); return; }
+  err.classList.remove('show'); btn.classList.add('busy'); btn.textContent='Signing in…';
+  sbSignIn(email, pass).then(function(){ return firstSyncAfterLogin(); }).then(function(){
+    loginEl.classList.remove('show'); btn.classList.remove('busy'); btn.textContent='Sign in';
+    startSync(); render();
+  }).catch(function(e){
+    btn.classList.remove('busy'); btn.textContent='Sign in';
+    var msg;
+    if(e.message==='NOCLOUD') msg='Your login works! But the family cloud storage isn\'t set up yet. Finish the one-time setup step, then sign in again.';
+    else if(/credential|invalid|grant|password|email|400/i.test(e.message)) msg='That email or password didn\'t work. Please check and try again.';
+    else msg='Could not sign in: '+e.message;
+    err.textContent=msg; err.classList.add('show');
+  });
+}
+function signOut(){ clearAuth(); syncStarted=false; render(); }
 
 /* ---------- Small helpers ---------- */
 function byId(id){ for(var i=0;i<state.people.length;i++) if(state.people[i].id===id) return state.people[i]; return null; }
 function esc(s){ return (s==null?'':(''+s)).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
+function storageNote(){ return auth
+  ? 'Private to your family — shared only between your &amp; Ane\'s phones, never on the public web.'
+  : 'Saved on this phone only.'; }
 function initials(name){ var w=(name||'').trim().split(/\s+/); return ((w[0]||'')[0]||'?').toUpperCase()+((w[1]||'')[0]||'').toUpperCase(); }
 function avatar(p,cls){ if(!p) return '';
   if(p.photo) return '<div class="avatar '+(cls||'')+'" style="background-image:url('+p.photo+')"></div>';
@@ -491,6 +669,14 @@ function viewToday(){
 
   var upcoming = upcomingList(t, 6);
 
+  var syncBanner = auth ? '' :
+    '<div class="card" style="display:flex;align-items:center;gap:12px;border-left:4px solid #C9A227">'+
+      '<div style="font-size:26px">☁️</div>'+
+      '<div style="flex:1;min-width:0"><div style="font-weight:800;font-size:14px">Not sharing yet</div>'+
+        '<div class="hint">Sign in so you &amp; Ane share everything.</div></div>'+
+      '<button class="btn sm" style="width:auto;padding:0 16px" data-signin="1">Sign in</button>'+
+    '</div>';
+
   return ''+
   '<div class="hero">'+
     '<div class="hero-top"><span data-logo="1" style="cursor:pointer">'+logoBadge(56)+'</span>'+
@@ -500,6 +686,7 @@ function viewToday(){
     '<div class="hero-greet">'+greet+'! 👋</div>'+
     '<div class="hero-count">'+evs.length+' event'+(evs.length===1?'':'s')+' today · '+homeCount+' of '+kids.length+' with us</div>'+
   '</div>'+
+  syncBanner+
   '<div class="sec-lbl">The Team</div>'+
   '<div class="card"><div class="whos-wrap">'+team+'</div></div>'+
   '<div class="sec-lbl">Today\'s plan</div>'+
@@ -608,7 +795,7 @@ function viewKids(){
     }).join('')+'</div><div class="hint" style="margin-top:11px">Tap a parent for their details.</div></div>';
   return parentsRow+
     '<div class="sec-lbl">The children</div>'+
-    '<div class="hint" style="margin:0 2px 12px">Tap anyone for their page — school, medical aid, passport, where they are this week. On their page, tap the photo to add a picture. Everything stays on this phone only.</div>'+
+    '<div class="hint" style="margin:0 2px 12px">Tap anyone for their page — school, medical aid, passport, where they are this week. On their page, tap the photo to add a picture. 🔒 '+storageNote()+'</div>'+
     '<div class="kid-grid">'+grid+'</div>'+
     '<div style="height:14px"></div><button class="btn ghost sm" data-addkid="1">＋ Add a child</button>';
 }
@@ -958,7 +1145,7 @@ function docSheet(kidId, key){
   var cur=k.docs&&k.docs[key];
   openSheet(
     '<div class="sheet-title">'+labels[key]+' — '+esc(k.name.split(' ')[0])+'</div>'+
-    '<div class="hint" style="margin:0 2px 14px">🔒 This photo is saved on this phone only. It is never uploaded anywhere.</div>'+
+    '<div class="hint" style="margin:0 2px 14px">🔒 '+storageNote()+'</div>'+
     (cur?'<div style="margin-bottom:12px"><img src="'+cur+'" style="width:100%;border-radius:14px" data-full="'+key+'"></div>':'')+
     '<label class="btn soft" style="display:flex;align-items:center;justify-content:center;cursor:pointer">📷 '+(cur?'Replace photo':'Take / choose photo')+'<input id="docFile" type="file" accept="image/*" style="display:none"></label>'+
     (cur?'<div style="height:10px"></div><button class="btn ghost" id="viewDoc">View full screen</button><div style="height:10px"></div><button class="btn danger" id="delDoc">Remove photo</button>':'')+
@@ -977,15 +1164,24 @@ function logoSheet(){
   var cur=state.appLogo;
   openSheet(
     '<div class="sheet-title">Logo at the top</div>'+
-    '<div class="hint" style="margin:0 2px 14px">This is the little picture at the top of the app (and on the calendar). 🔒 Saved on this phone only — not on the public web.</div>'+
+    '<div class="hint" style="margin:0 2px 14px">This is the little picture at the top of the app (and on the calendar). 🔒 '+storageNote()+'</div>'+
     (cur?'<div style="text-align:center;margin-bottom:14px"><div class="avatar lg" style="width:130px;height:130px;margin:0 auto;border-radius:16px;background-image:url('+cur+')"></div></div>':'')+
     '<label class="btn soft" style="display:flex;align-items:center;justify-content:center;cursor:pointer">📷 '+(cur?'Change picture':'Choose a picture')+'<input id="logoFile" type="file" accept="image/*" style="display:none"></label>'+
     (cur?'<div style="height:10px"></div><button class="btn ghost" id="logoReset">Use the family crest instead</button>':'')+
-    '<div style="height:6px"></div><button class="btn ghost" data-close="1">Close</button>'
+    '<div style="height:18px"></div>'+
+    '<div class="sec-lbl" style="margin:0 2px 8px">Sharing</div>'+
+    (auth
+      ? '<div class="card" style="margin-bottom:10px;display:flex;align-items:center;gap:10px"><div style="font-size:22px">☁️</div><div style="flex:1;min-width:0"><div style="font-weight:800;font-size:13.5px">Sharing is on</div><div class="hint" style="word-break:break-word">Signed in as '+esc(auth.email)+'. Changes appear on both phones.</div></div></div>'+
+        '<button class="btn ghost" id="signOutBtn">Sign out</button>'
+      : '<div class="hint" style="margin:0 2px 11px">Right now this phone is on its own. Sign in so you &amp; Ane share the same calendar, kids, photos and budget.</div>'+
+        '<button class="btn" id="signInBtn" style="background:#C9A227;color:#20232E">☁️ Sign in to share with Ane</button>')+
+    '<div style="height:12px"></div><button class="btn ghost" data-close="1">Close</button>'
   );
   document.getElementById('logoFile').onchange=function(){ var f=this.files[0]; if(!f)return;
     resizeImage(f,function(u){ state.appLogo=u; save(); closeSheet(); render(); }, 512); };
   if(cur) document.getElementById('logoReset').onclick=function(){ delete state.appLogo; save(); closeSheet(); render(); };
+  var sib=document.getElementById('signInBtn'); if(sib) sib.onclick=function(){ closeSheet(); showLogin(); };
+  var sob=document.getElementById('signOutBtn'); if(sob) sob.onclick=function(){ if(!confirm('Sign out of sharing on this phone? Your info stays on this phone, but it will stop updating from Ane\'s phone until you sign in again.'))return; closeSheet(); signOut(); };
 }
 
 /* ---- Profile photo for a person ---- */
@@ -993,7 +1189,7 @@ function photoSheet(pid){
   var p=byId(pid); var first=p.name.split(' ')[0];
   openSheet(
     '<div class="sheet-title">Photo — '+esc(first)+'</div>'+
-    '<div class="hint" style="margin:0 2px 14px">🔒 Saved on this phone only. This becomes '+esc(first)+'\'s little picture across the app.</div>'+
+    '<div class="hint" style="margin:0 2px 14px">🔒 '+storageNote()+' This becomes '+esc(first)+'\'s little picture across the app.</div>'+
     (p.photo?'<div style="text-align:center;margin-bottom:14px"><div class="avatar lg" style="width:130px;height:130px;margin:0 auto;background-image:url('+p.photo+')"></div></div>':'')+
     '<label class="btn soft" style="display:flex;align-items:center;justify-content:center;cursor:pointer">📷 '+(p.photo?'Change photo':'Take / choose photo')+'<input id="pfFile" type="file" accept="image/*" style="display:none"></label>'+
     (p.photo?'<div style="height:10px"></div><button class="btn danger" id="pfDel">Remove photo</button>':'')+
@@ -1079,6 +1275,7 @@ document.getElementById('addBtn').addEventListener('click',function(){
 document.getElementById('screen').addEventListener('click',function(e){
   var t;
   if(t=e.target.closest('[data-tab]')) return go(t.getAttribute('data-tab'));
+  if(t=e.target.closest('[data-signin]')) return showLogin();
   if(t=e.target.closest('[data-logo]')) return logoSheet();
   if(t=e.target.closest('[data-photo]')) return photoSheet(t.getAttribute('data-photo'));
   if(t=e.target.closest('[data-person]')){ view.person=t.getAttribute('data-person'); render(); window.scrollTo(0,0); return; }
@@ -1111,8 +1308,10 @@ function removeKid(id){ var k=byId(id); if(!confirm('Remove '+k.name+' from the 
 /* =========================================================
    Boot
    ========================================================= */
+loadAuth();
 load();
 render();
+if(auth) startSync();
 </script>
 </body>
 </html>
